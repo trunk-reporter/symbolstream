@@ -115,7 +115,7 @@ public:
         /* Open TCP connections */
         for (auto &stream : symbol_streams_) {
             if (stream.tcp) {
-                stream.tcp_socket = std::make_unique<ip::tcp::socket>(symbol_tcp_io_service);
+                stream.tcp_socket = std::make_unique<ip::tcp::socket>(udp_io_service_);
                 try {
                     ip::tcp::endpoint ep(ip::address::from_string(stream.address), stream.port);
                     stream.tcp_socket->connect(ep);
@@ -156,7 +156,7 @@ public:
         if (elapsed < 5) return;  /* rate-limit: 5s backoff */
         stream.last_reconnect_attempt = now;
         try {
-            stream.tcp_socket = std::make_unique<ip::tcp::socket>(symbol_tcp_io_service);
+            stream.tcp_socket = std::make_unique<ip::tcp::socket>(udp_io_service_);
             ip::tcp::endpoint ep(ip::address::from_string(stream.address), stream.port);
             stream.tcp_socket->connect(ep);
             BOOST_LOG_TRIVIAL(info) << "[symbolstream] TCP reconnected to "
