@@ -51,6 +51,8 @@
 #include <boost/asio.hpp>
 #include <boost/foreach.hpp>
 #include <chrono>
+#include <memory>
+#include <vector>
 
 using namespace boost::asio;
 
@@ -60,24 +62,28 @@ struct symbol_stream_t {
     std::string short_name;
     long port;
     ip::udp::endpoint remote_endpoint;
-    ip::tcp::socket *tcp_socket;
+    std::unique_ptr<ip::tcp::socket> tcp_socket;
     bool sendJSON = false;
     bool tcp = false;
     int maxErrors = 10;
     std::chrono::steady_clock::time_point last_reconnect_attempt;
 };
 
-static std::vector<symbol_stream_t> symbol_streams;
-static io_service symbol_tcp_io_service;
+// TODO: Refactor symbol_tcp_io_service to RAII ownership (wrap in a class
+// or unique_ptr with proper lifecycle) instead of file-scope static; also
+// add a mutex for symbol_streams_ which is accessed from parse_config, start,
+// stop, voice_codec_data, call_start, and call_end without synchronization.
 
 class Symbol_Stream : public Plugin_Api {
     io_service udp_io_service_;
     ip::udp::socket udp_socket_{udp_io_service_};
+    std::vector<symbol_stream_t> symbol_streams_;
 
 public:
     Symbol_Stream() {}
 
     int parse_config(json config_data) override {
+        symbol_streams_.clear();
         if (!config_data.contains("streams")) {
             BOOST_LOG_TRIVIAL(error) << "[symbolstream] No 'streams' array in config";
             return -1;
@@ -100,16 +106,16 @@ public:
                 << stream.port << (stream.tcp ? " (TCP)" : " (UDP)")
                 << (stream.sendJSON ? " +JSON" : "");
 
-            symbol_streams.push_back(stream);
+            symbol_streams_.push_back(std::move(stream));
         }
         return 0;
     }
 
     int start() override {
         /* Open TCP connections */
-        for (auto &stream : symbol_streams) {
+        for (auto &stream : symbol_streams_) {
             if (stream.tcp) {
-                stream.tcp_socket = new ip::tcp::socket(symbol_tcp_io_service);
+                stream.tcp_socket = std::make_unique<ip::tcp::socket>(symbol_tcp_io_service);
                 try {
                     ip::tcp::endpoint ep(ip::address::from_string(stream.address), stream.port);
                     stream.tcp_socket->connect(ep);
@@ -117,8 +123,7 @@ public:
                         << stream.address << ":" << stream.port;
                 } catch (std::exception &e) {
                     BOOST_LOG_TRIVIAL(error) << "[symbolstream] TCP connect failed: " << e.what();
-                    delete stream.tcp_socket;
-                    stream.tcp_socket = nullptr;
+                    stream.tcp_socket.reset();
                 }
             }
         }
@@ -126,18 +131,18 @@ public:
         /* Open UDP socket */
         udp_socket_.open(ip::udp::v4());
         BOOST_LOG_TRIVIAL(info) << "[symbolstream] Plugin started ("
-            << symbol_streams.size() << " streams)";
+            << symbol_streams_.size() << " streams)";
         return 0;
     }
 
     int stop() override {
-        for (auto &stream : symbol_streams) {
+        for (auto &stream : symbol_streams_) {
             if (stream.tcp && stream.tcp_socket) {
                 stream.tcp_socket->close();
-                delete stream.tcp_socket;
-                stream.tcp_socket = nullptr;
+                stream.tcp_socket.reset();
             }
         }
+        symbol_streams_.clear();
         return 0;
     }
 
@@ -151,15 +156,14 @@ public:
         if (elapsed < 5) return;  /* rate-limit: 5s backoff */
         stream.last_reconnect_attempt = now;
         try {
-            stream.tcp_socket = new ip::tcp::socket(symbol_tcp_io_service);
+            stream.tcp_socket = std::make_unique<ip::tcp::socket>(symbol_tcp_io_service);
             ip::tcp::endpoint ep(ip::address::from_string(stream.address), stream.port);
             stream.tcp_socket->connect(ep);
             BOOST_LOG_TRIVIAL(info) << "[symbolstream] TCP reconnected to "
                 << stream.address << ":" << stream.port;
         } catch (std::exception &e) {
             BOOST_LOG_TRIVIAL(debug) << "[symbolstream] TCP reconnect failed: " << e.what();
-            delete stream.tcp_socket;
-            stream.tcp_socket = nullptr;
+            stream.tcp_socket.reset();
         }
     }
 
@@ -180,7 +184,7 @@ public:
          * Fall back to the call's talkgroup from the channelFile CSV. */
         long effective_tgid = (tgid != 0) ? tgid : call->get_talkgroup();
 
-        BOOST_FOREACH (auto &stream, symbol_streams) {
+        BOOST_FOREACH (auto &stream, symbol_streams_) {
             if (!stream.short_name.empty() && stream.short_name != short_name)
                 continue;
             if (stream.TGID != 0 && stream.TGID != effective_tgid)
@@ -226,8 +230,7 @@ public:
                     } catch (std::exception &e) {
                         BOOST_LOG_TRIVIAL(debug) << "[symbolstream] TCP send error: " << e.what();
                         try { stream.tcp_socket->close(); } catch (...) {}
-                        delete stream.tcp_socket;
-                        stream.tcp_socket = nullptr;
+                        stream.tcp_socket.reset();
                         stream.last_reconnect_attempt = std::chrono::steady_clock::now();
                     }
                 }
@@ -245,7 +248,7 @@ public:
         std::string short_name = call->get_short_name();
         boost::system::error_code error;
 
-        BOOST_FOREACH (auto &stream, symbol_streams) {
+        BOOST_FOREACH (auto &stream, symbol_streams_) {
             if (!stream.sendJSON) continue;
             if (!stream.short_name.empty() && stream.short_name != short_name) continue;
             if (stream.TGID != 0 && stream.TGID != tgid) continue;
@@ -270,8 +273,7 @@ public:
                     catch (std::exception &e) {
                         BOOST_LOG_TRIVIAL(warning) << "[symbolstream] TCP send failed on call_start: " << e.what();
                         try { stream.tcp_socket->close(); } catch (...) {}
-                        delete stream.tcp_socket;
-                        stream.tcp_socket = nullptr;
+                        stream.tcp_socket.reset();
                         stream.last_reconnect_attempt = std::chrono::steady_clock::now();
                     }
                 } else {
@@ -287,7 +289,7 @@ public:
     int call_end(Call_Data_t call_info) override {
         boost::system::error_code error;
 
-        BOOST_FOREACH (auto &stream, symbol_streams) {
+        BOOST_FOREACH (auto &stream, symbol_streams_) {
             if (!stream.sendJSON) continue;
             if (!stream.short_name.empty() && stream.short_name != call_info.short_name) continue;
             if (stream.TGID != 0 && stream.TGID != call_info.talkgroup) continue;
@@ -316,8 +318,7 @@ public:
                     catch (std::exception &e) {
                         BOOST_LOG_TRIVIAL(warning) << "[symbolstream] TCP send failed on call_end: " << e.what();
                         try { stream.tcp_socket->close(); } catch (...) {}
-                        delete stream.tcp_socket;
-                        stream.tcp_socket = nullptr;
+                        stream.tcp_socket.reset();
                         stream.last_reconnect_attempt = std::chrono::steady_clock::now();
                     }
                 } else {
